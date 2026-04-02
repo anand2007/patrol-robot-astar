@@ -1,0 +1,303 @@
+
+<style>
+  #sim-root { font-family: var(--font-mono); padding: 1rem 0; }
+  #canvas-wrap { position: relative; width: 100%; max-width: 520px; margin: 0 auto; }
+  canvas { width: 100%; border: 0.5px solid var(--color-border-secondary); border-radius: var(--border-radius-lg); display: block; background: #0d1117; }
+  .ctrl-row { display: flex; gap: 8px; align-items: center; margin: 10px auto; max-width: 520px; flex-wrap: wrap; }
+  button.sim-btn { background: transparent; border: 0.5px solid var(--color-border-secondary); border-radius: var(--border-radius-md); padding: 6px 14px; font-size: 13px; font-family: var(--font-mono); color: var(--color-text-primary); cursor: pointer; }
+  button.sim-btn:hover { background: var(--color-background-secondary); }
+  button.sim-btn.active { border-color: #00e5ff; color: #00e5ff; }
+  .speed-wrap { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--color-text-secondary); }
+  #log-box { max-width: 520px; margin: 10px auto 0; border: 0.5px solid var(--color-border-tertiary); border-radius: var(--border-radius-md); max-height: 160px; overflow-y: auto; padding: 8px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--color-text-secondary); background: var(--color-background-secondary); }
+  #log-box .log-entry { padding: 2px 0; border-bottom: 0.5px solid var(--color-border-tertiary); }
+  #log-box .log-entry:last-child { border-bottom: none; }
+  .tag-visited { color: #00e5ff; }
+  .tag-returned { color: #00ff88; }
+  .tag-skipped { color: #ff9900; }
+  .stats-row { display: flex; gap: 10px; max-width: 520px; margin: 8px auto; }
+  .stat-card { flex: 1; background: var(--color-background-secondary); border-radius: var(--border-radius-md); padding: 8px 12px; text-align: center; }
+  .stat-label { font-size: 11px; color: var(--color-text-secondary); font-family: var(--font-mono); }
+  .stat-val { font-size: 18px; font-weight: 500; color: var(--color-text-primary); font-family: var(--font-mono); }
+</style>
+
+<div id="sim-root">
+  <div class="ctrl-row">
+    <button class="sim-btn active" id="btn-start" onclick="toggleSim()">&#9654; start</button>
+    <button class="sim-btn" id="btn-add-obs" onclick="addDynObstacle()">+ obstacle</button>
+    <button class="sim-btn" onclick="resetSim()">&#8635; reset</button>
+    <div class="speed-wrap">
+      <span>speed</span>
+      <input type="range" min="1" max="8" value="3" id="speed-slider" style="width:80px" oninput="document.getElementById('speed-val').textContent=this.value+'×'">
+      <span id="speed-val">3×</span>
+    </div>
+  </div>
+
+  <div class="stats-row">
+    <div class="stat-card"><div class="stat-label">cycle</div><div class="stat-val" id="st-cycle">0</div></div>
+    <div class="stat-card"><div class="stat-label">waypoint</div><div class="stat-val" id="st-wp" style="font-size:13px">—</div></div>
+    <div class="stat-card"><div class="stat-label">distance</div><div class="stat-val" id="st-dist">0</div></div>
+    <div class="stat-card"><div class="stat-label">visits</div><div class="stat-val" id="st-visits">0</div></div>
+  </div>
+
+  <div id="canvas-wrap">
+    <canvas id="cv" width="520" height="520"></canvas>
+  </div>
+
+  <div id="log-box"><div class="log-entry" style="color:var(--color-text-tertiary)">— patrol log will appear here —</div></div>
+</div>
+
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 520, H = 520, PAD = 30;
+const GW = W - 2*PAD, GH = H - 2*PAD;
+
+const WAYPOINTS = [
+  { name:'BASE',       wx:0.10, wy:0.10 },
+  { name:'SECTOR-A',  wx:0.80, wy:0.15 },
+  { name:'SECTOR-B',  wx:0.85, wy:0.75 },
+  { name:'SECTOR-C',  wx:0.50, wy:0.90 },
+  { name:'SECTOR-D',  wx:0.15, wy:0.75 },
+  { name:'CHECKPOINT',wx:0.45, wy:0.45 },
+];
+
+let OBSTACLES = [
+  { x:0.25, y:0.20, w:0.12, h:0.18 },
+  { x:0.55, y:0.30, w:0.15, h:0.10 },
+  { x:0.30, y:0.60, w:0.10, h:0.15 },
+];
+
+function wp2px(wx, wy) { return [PAD + wx*GW, PAD + wy*GH]; }
+function px2wp(px, py) { return [(px-PAD)/GW, (py-PAD)/GH]; }
+
+const GRES = 60;
+function ij2wp(i,j){ return [i/GRES, j/GRES]; }
+function wp2ij(wx,wy){ return [Math.round(wx*GRES), Math.round(wy*GRES)]; }
+function inObs(i,j,obs){ return i/GRES>=obs.x && i/GRES<obs.x+obs.w && j/GRES>=obs.y && j/GRES<obs.y+obs.h; }
+function blocked(i,j){ return OBSTACLES.some(o=>inObs(i,j,o)) || i<0||j<0||i>=GRES||j>=GRES; }
+function dist(a,b){ return Math.sqrt((a[0]-b[0])**2+(a[1]-b[1])**2); }
+
+function astar(swx,swy,gwx,gwy){
+  const [si,sj]=wp2ij(swx,swy), [gi,gj]=wp2ij(gwx,gwy);
+  const key=(i,j)=>i*100+j;
+  const open=[[0,[si,sj]]]; const g={[key(si,sj)]:0};
+  const from={}; const vis=new Set();
+  while(open.length){
+    open.sort((a,b)=>a[0]-b[0]);
+    const [,cur]=open.shift();
+    const [ci,cj]=cur; const k=key(ci,cj);
+    if(vis.has(k)) continue; vis.add(k);
+    if(ci===gi&&cj===gj){
+      const path=[];let n=cur;
+      while(from[key(n[0],n[1])]){path.unshift(n);n=from[key(n[0],n[1])];}
+      path.unshift([si,sj]);
+      return path.map(([i,j])=>ij2wp(i,j));
+    }
+    for(const [di,dj] of [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]]){
+      const ni=ci+di,nj=cj+dj;
+      if(blocked(ni,nj)) continue;
+      const ng=g[k]+(di&&dj?1.414:1);
+      if(ng<(g[key(ni,nj)]??Infinity)){
+        g[key(ni,nj)]=ng; from[key(ni,nj)]=cur;
+        open.push([ng+dist([ni,nj],[gi,gj]),[ ni,nj]]);
+      }
+    }
+  }
+  return [[swx,swy],[gwx,gwy]];
+}
+
+let robot={wx:WAYPOINTS[0].wx,wy:WAYPOINTS[0].wy};
+let pathSegs=[], segIdx=0, tIdx=0;
+let running=false, raf=null;
+let cycle=0, wpIdx=0, visits=0, totalDist=0;
+let trail=[];
+let lastT=null, dynAdded=false;
+
+function buildRoute(){
+  const route=[...WAYPOINTS.slice(1),WAYPOINTS[0]];
+  pathSegs=[];
+  let src=WAYPOINTS[0];
+  for(const dst of route){
+    const pts=astar(src.wx,src.wy,dst.wx,dst.wy);
+    pathSegs.push({pts,dst});
+    src=dst;
+  }
+  segIdx=0; tIdx=0;
+}
+
+function resetSim(){
+  cancelAnimationFrame(raf); running=false;
+  robot={wx:WAYPOINTS[0].wx,wy:WAYPOINTS[0].wy};
+  trail=[]; cycle=0; wpIdx=0; visits=0; totalDist=0;
+  dynAdded=false; lastT=null;
+  OBSTACLES=OBSTACLES.slice(0,3);
+  buildRoute();
+  updateStats(); clearLog();
+  document.getElementById('btn-start').textContent='▶ start';
+  document.getElementById('btn-start').classList.add('active');
+  draw();
+}
+
+function toggleSim(){
+  if(running){ running=false; cancelAnimationFrame(raf); document.getElementById('btn-start').textContent='▶ start'; }
+  else { running=true; lastT=null; document.getElementById('btn-start').textContent='⏸ pause'; loop(); }
+}
+
+function addDynObstacle(){
+  const candidates=[[0.60,0.55,0.08,0.08],[0.18,0.35,0.10,0.08],[0.68,0.15,0.08,0.10]];
+  const o=candidates[Math.floor(Math.random()*candidates.length)];
+  OBSTACLES.push({x:o[0],y:o[1],w:o[2],h:o[3]});
+  buildRoute(); addLog(`[ENV] new obstacle at (${(o[0]*100).toFixed(0)},${(o[1]*100).toFixed(0)}) — path recalculated`,'skipped');
+  draw();
+}
+
+const SPEED_BASE=0.0003;
+function loop(ts){
+  if(!running) return;
+  raf=requestAnimationFrame(loop);
+  if(lastT===null){lastT=ts;return;}
+  const dt=ts-lastT; lastT=ts;
+  const speed=parseInt(document.getElementById('speed-slider').value)*SPEED_BASE;
+  const step=speed*dt;
+
+  const seg=pathSegs[segIdx];
+  if(!seg){cycle++;buildRoute();return;}
+  const pts=seg.pts;
+  if(tIdx>=pts.length-1){
+    const wp=seg.dst;
+    const isReturn=wp.name===WAYPOINTS[0].name;
+    addLog(`${isReturn?'RETURNED to':'VISITED'} ${wp.name} (${(wp.wx*100).toFixed(1)}, ${(wp.wy*100).toFixed(1)})`, isReturn?'returned':'visited');
+    visits++;
+    if(isReturn) cycle++;
+    segIdx++;
+    if(segIdx>=pathSegs.length){buildRoute();}
+    tIdx=0;
+    updateStats(seg.dst.name);
+    return;
+  }
+  const a=pts[tIdx], b=pts[tIdx+1];
+  const d=dist(a,b)||0.001;
+  const t=step/d;
+  if(t>=1){
+    totalDist+=d*100;
+    robot={wx:b[0],wy:b[1]};
+    trail.push({wx:b[0],wy:b[1]});
+    if(trail.length>400) trail.shift();
+    tIdx++;
+  } else {
+    robot={wx:a[0]+(b[0]-a[0])*t,wy:a[1]+(b[1]-a[1])*t};
+    trail.push({...robot});
+    if(trail.length>400) trail.shift();
+  }
+  updateStats();
+  draw();
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#0d1117'; ctx.fillRect(0,0,W,H);
+
+  // grid
+  ctx.strokeStyle='rgba(255,255,255,0.04)'; ctx.lineWidth=0.5;
+  for(let i=0;i<=10;i++){
+    const x=PAD+i*GW/10, y=PAD+i*GH/10;
+    ctx.beginPath(); ctx.moveTo(x,PAD); ctx.lineTo(x,PAD+GH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(PAD,y); ctx.lineTo(PAD+GW,y); ctx.stroke();
+  }
+
+  // planned route (faint)
+  ctx.setLineDash([4,4]); ctx.strokeStyle='rgba(255,255,255,0.12)'; ctx.lineWidth=1;
+  for(let i=0;i<WAYPOINTS.length;i++){
+    const a=WAYPOINTS[i], b=WAYPOINTS[(i+1)%WAYPOINTS.length];
+    const [ax,ay]=wp2px(a.wx,a.wy), [bx,by]=wp2px(b.wx,b.wy);
+    ctx.beginPath(); ctx.moveTo(ax,ay); ctx.lineTo(bx,by); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // A* path ahead
+  const seg=pathSegs[segIdx];
+  if(seg){
+    ctx.strokeStyle='rgba(0,229,255,0.25)'; ctx.lineWidth=1.5;
+    ctx.beginPath();
+    seg.pts.slice(tIdx).forEach(([wx,wy],k)=>{
+      const [px,py]=wp2px(wx,wy);
+      k===0?ctx.moveTo(px,py):ctx.lineTo(px,py);
+    });
+    ctx.stroke();
+  }
+
+  // obstacles
+  OBSTACLES.forEach(o=>{
+    const [ox,oy]=wp2px(o.x,o.y);
+    const [ow,oh]=[o.w*GW,o.h*GH];
+    ctx.fillStyle='rgba(58,0,0,0.85)'; ctx.strokeStyle='#ff4444'; ctx.lineWidth=0.5;
+    ctx.beginPath(); ctx.roundRect(ox,oy,ow,oh,4);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle='rgba(255,68,68,0.15)';
+    ctx.beginPath(); ctx.roundRect(ox,oy,ow,oh,4); ctx.fill();
+  });
+
+  // trail
+  if(trail.length>1){
+    const grad=ctx.createLinearGradient(0,0,W,H);
+    grad.addColorStop(0,'rgba(0,229,255,0.05)');
+    grad.addColorStop(1,'rgba(0,229,255,0.3)');
+    ctx.strokeStyle=grad; ctx.lineWidth=1.5;
+    ctx.beginPath();
+    trail.forEach(({wx,wy},k)=>{
+      const [px,py]=wp2px(wx,wy);
+      k===0?ctx.moveTo(px,py):ctx.lineTo(px,py);
+    });
+    ctx.stroke();
+  }
+
+  // waypoints
+  WAYPOINTS.forEach((wp,i)=>{
+    const [px,py]=wp2px(wp.wx,wp.wy);
+    const isBase=i===0;
+    ctx.beginPath(); ctx.arc(px,py,isBase?8:6,0,Math.PI*2);
+    ctx.fillStyle=isBase?'#00ff88':'rgba(0,229,255,0.8)'; ctx.fill();
+    ctx.strokeStyle=isBase?'#00ff88':'#00e5ff'; ctx.lineWidth=0.5; ctx.stroke();
+    ctx.fillStyle=isBase?'#00ff88':'#00e5ff';
+    ctx.font='10px monospace'; ctx.textAlign='left';
+    ctx.fillText(wp.name,px+9,py+4);
+  });
+
+  // robot
+  const [rx,ry]=wp2px(robot.wx,robot.wy);
+  // glow ring
+  ctx.beginPath(); ctx.arc(rx,ry,14,0,Math.PI*2);
+  ctx.fillStyle='rgba(255,204,0,0.12)'; ctx.fill();
+  ctx.beginPath(); ctx.arc(rx,ry,9,0,Math.PI*2);
+  ctx.fillStyle='rgba(255,204,0,0.25)'; ctx.fill();
+  // body
+  ctx.beginPath(); ctx.arc(rx,ry,6,0,Math.PI*2);
+  ctx.fillStyle='#ffcc00'; ctx.fill();
+  ctx.strokeStyle='#fff'; ctx.lineWidth=0.5; ctx.stroke();
+}
+
+function updateStats(wpName){
+  document.getElementById('st-cycle').textContent=cycle;
+  document.getElementById('st-dist').textContent=totalDist.toFixed(0);
+  document.getElementById('st-visits').textContent=visits;
+  if(wpName) document.getElementById('st-wp').textContent=wpName;
+}
+
+function addLog(msg, type){
+  const box=document.getElementById('log-box');
+  const d=document.createElement('div');
+  d.className='log-entry';
+  const ts=new Date().toTimeString().slice(0,8);
+  const cls=type==='visited'?'tag-visited':type==='returned'?'tag-returned':'tag-skipped';
+  const tag=type==='visited'?'VISITED':type==='returned'?'RETURNED':'ENV';
+  d.innerHTML=`<span style="color:var(--color-text-tertiary)">${ts}</span> <span class="${cls}">[${tag}]</span> ${msg}`;
+  if(box.children[0]?.style.color?.includes('tertiary')) box.innerHTML='';
+  box.appendChild(d); box.scrollTop=box.scrollHeight;
+}
+
+function clearLog(){
+  document.getElementById('log-box').innerHTML='<div class="log-entry" style="color:var(--color-text-tertiary)">— patrol log will appear here —</div>';
+}
+
+buildRoute(); draw();
+</script>

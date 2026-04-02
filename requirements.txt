@@ -1,0 +1,6 @@
+# patrol_robot.py — Python dependencies
+# Core library only uses the standard library (heapq, math, csv, threading, etc.)
+# matplotlib is optional and only needed for --visualize
+
+matplotlib>=3.7.0
+pytest>=7.4.0
